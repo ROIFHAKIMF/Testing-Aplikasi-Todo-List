@@ -1,16 +1,13 @@
 // lib/api/task_api.dart
 import 'dart:convert';
-import 'dart:io';
-
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/task.dart';
 
 class TaskApiService {
-  static const String _baseUrl = 'https://bzjledwkoxfnzvtpybgt.supabase.co';
-  static const String _apiKey =
-      'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImJ6amxlZHdrb3hmbnp2dHB5Ymd0Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjU1NDIyMjQsImV4cCI6MjA4MTExODIyNH0.UPdHQxiRT9Szu6RIAdTg9QmuX78a25C-FoIqYmgZCdQ';
+  static const String _baseUrl = 'https://lhpjdpxjscjdmzjfuhik.supabase.co';
+  static const String _apiKey = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImxocGpkcHhqc2NqZG16amZ1aGlrIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjQyNDkwMDgsImV4cCI6MjA3OTgyNTAwOH0.dwEAkQMse7dZFaSdZ1eNdCn6aWp1OoRH4ZJ79VABrRQ';
 
   String? _accessToken;
   String? _refreshTokenStr;
@@ -44,7 +41,7 @@ class TaskApiService {
   // CORE REQUEST HANDLER (AUTO REFRESH & RETRY)
   // =========================================================
 
-  Future<http.Response?> _makeRequest(
+  Future<http.Response> _makeRequest(
     String method,
     String endpoint, {
     Map<String, dynamic>? body,
@@ -145,16 +142,13 @@ class TaskApiService {
   // =========================================================
 
   Future<List<Task>> getTasks() async {
-    try {
-      final response = await _makeRequest('GET', '/rest/v1/tasks?select=*&order=created_at.desc');
+    final response = await _makeRequest('GET', '/rest/v1/tasks?select=*&order=created_at.desc');
 
-      if (response != null && response.statusCode == 200) {
-        final List data = jsonDecode(response.body);
-        return data.map((json) => Task.fromJson(json)).toList();
-      }
-      return [];
-    } catch (e) {
-      return []; 
+    if (response.statusCode == 200) {
+      final List data = jsonDecode(response.body);
+      return data.map((json) => Task.fromJson(json)).toList();
+    } else {
+      throw Exception('Failed to load tasks: ${response.statusCode}');
     }
   }
 
@@ -167,7 +161,7 @@ class TaskApiService {
         returnRepresentation: true
       );
 
-      if (response != null && (response.statusCode == 200 || response.statusCode == 201)) {
+      if (response.statusCode == 200 || response.statusCode == 201) {
         final data = jsonDecode(response.body);
         if (data is List && data.isNotEmpty) {
           return Task.fromJson(data[0]);
@@ -189,7 +183,7 @@ class TaskApiService {
         '/rest/v1/tasks?id=eq.${task.serverId}',
         body: task.toJson()
       );
-      return response != null && (response.statusCode == 200 || response.statusCode == 204);
+      return response.statusCode == 200 || response.statusCode == 204;
     } catch (e) {
       return false;
     }
@@ -201,7 +195,7 @@ class TaskApiService {
         'DELETE', 
         '/rest/v1/tasks?id=eq.$serverId'
       );
-      return response != null && (response.statusCode == 200 || response.statusCode == 204);
+      return response.statusCode == 200 || response.statusCode == 204;
     } catch (e) {
       return false;
     }
@@ -308,7 +302,9 @@ class TaskApiService {
 
     if (user != null) {
       await prefs.setString('user_id', user['id'].toString());
-      await prefs.setString('user_email', user['email']);
+      if (user['email'] != null) {
+        await prefs.setString('user_email', user['email']);
+      }
     }
   }
 }

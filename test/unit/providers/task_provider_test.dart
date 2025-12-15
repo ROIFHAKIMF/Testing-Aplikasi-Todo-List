@@ -4,6 +4,7 @@ import 'package:rest_api_demo/api/task_api.dart';
 import 'package:rest_api_demo/local/task_local_db.dart';
 import 'package:rest_api_demo/providers/task_provider.dart';
 import 'package:rest_api_demo/models/task.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 // Manual Mock untuk TaskApiService
 class MockTaskApiService extends Mock implements TaskApiService {
@@ -72,6 +73,9 @@ void main() {
   late MockTaskLocalDb mockLocalDb;
 
   setUp(() {
+    // Mock SharedPreferences karena digunakan di dalam TaskProvider (loadLastSyncTime, logout, dll)
+    SharedPreferences.setMockInitialValues({});
+    
     mockApiService = MockTaskApiService();
     mockLocalDb = MockTaskLocalDb();
     provider = TaskProvider(mockApiService, mockLocalDb);

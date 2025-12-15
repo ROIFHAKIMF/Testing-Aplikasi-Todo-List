@@ -1,5 +1,3 @@
-// lib/providers/task_provider.dart
-
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -13,80 +11,35 @@ class TaskProvider extends ChangeNotifier {
 
   TaskProvider(this._apiService, this._localDb);
 
-  // ============================================================
-  // AUTH STATE
-  // ============================================================
+  static const String _pendingDeletionsKey = 'pending_deletions';
+
+  // Auth state
   bool _isAuthenticated = false;
   bool _isAuthLoading = true;
   bool _isTaskLoading = false;
-  bool _isSyncing = false;
-
   String? _email;
   String? _userId;
   String? _errorMessage;
-  
-  // State baru
-  bool _showOnlyUnsynced = false;
-  DateTime? _lastSyncTime;
 
-  // ============================================================
-  // TASK STATE
-  // ============================================================
+  // Task state
   List<Task> _tasks = [];
+  bool _isSyncing = false;
 
-  // ============================================================
-  // GETTERS
-  // ============================================================
+  // Getters
   bool get isAuthenticated => _isAuthenticated;
   bool get isAuthLoading => _isAuthLoading;
   bool get isTaskLoading => _isTaskLoading;
   bool get isSyncing => _isSyncing;
-  
   String? get email => _email;
   String? get userId => _userId;
   String? get errorMessage => _errorMessage;
-  
-  bool get showOnlyUnsynced => _showOnlyUnsynced;
-  DateTime? get lastSyncTime => _lastSyncTime;
-
-  List<Task> get tasks {
-    if (_showOnlyUnsynced) {
-      return _tasks.where((t) => !t.isSynced).toList();
-    }
-    return _tasks;
-  }
-
+  List<Task> get tasks => _tasks;
   int get unsyncedCount =>
       _tasks.where((task) => task.isSynced == false).length;
 
-  // ============================================================
-  // FILTERS & UI HELPERS
-  // ============================================================
-  
-  void toggleFilterUnsynced() {
-    _showOnlyUnsynced = !_showOnlyUnsynced;
-    notifyListeners();
-  }
-
-  Future<void> _loadLastSyncTime() async {
-    final prefs = await SharedPreferences.getInstance();
-    final epoch = prefs.getInt('last_sync_time');
-    if (epoch != null) {
-      _lastSyncTime = DateTime.fromMillisecondsSinceEpoch(epoch);
-    }
-    notifyListeners();
-  }
-
-  Future<void> _updateLastSyncTime() async {
-    _lastSyncTime = DateTime.now();
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setInt('last_sync_time', _lastSyncTime!.millisecondsSinceEpoch);
-    notifyListeners();
-  }
-
-  // ============================================================
+  // =========================
   // AUTH FLOW
-  // ============================================================
+  // =========================
 
   Future<void> checkSession() async {
     _isAuthLoading = true;
@@ -97,8 +50,6 @@ class TaskProvider extends ChangeNotifier {
       _isAuthenticated = true;
       _email = session['email'];
       _userId = session['userId'];
-
-      await _loadLastSyncTime();
       await loadTasksOfflineFirst();
     }
 
@@ -119,13 +70,11 @@ class TaskProvider extends ChangeNotifier {
       _isAuthenticated = true;
       _email = result['user']['email'];
       _userId = result['user']['id'];
-
-      await _loadLastSyncTime();
       await loadTasksOfflineFirst();
       notifyListeners();
       return true;
     } else {
-      _errorMessage = 'Login gagal. Periksa email & password.';
+      _errorMessage = 'Login gagal. Periksa email dan password.';
       notifyListeners();
       return false;
     }
@@ -144,7 +93,6 @@ class TaskProvider extends ChangeNotifier {
       _isAuthenticated = true;
       _email = result['user']['email'];
       _userId = result['user']['id'].toString();
-
       await loadTasksOfflineFirst();
       notifyListeners();
       return true;
@@ -158,130 +106,99 @@ class TaskProvider extends ChangeNotifier {
   Future<void> logout() async {
     await _apiService.logout();
     await _localDb.clearAll();
-
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_pendingDeletionsKey);
     _isAuthenticated = false;
     _email = null;
     _userId = null;
     _tasks = [];
-    _lastSyncTime = null;
-    
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove('last_sync_time');
-    
     notifyListeners();
   }
 
-  // ============================================================
-  // SYNC OPERATIONS
-  // ============================================================
+  // =========================
+  // TASK OPERATIONS (OFFLINE-FIRST)
+  // =========================
 
-  Future<void> forceSync() async {
-    if (_userId == null) return;
-    
+  Future<void> _addPendingDeletion(int serverId) async {
+    final prefs = await SharedPreferences.getInstance();
+    final pending = prefs.getStringList(_pendingDeletionsKey) ?? [];
+    if (!pending.contains(serverId.toString())) {
+      pending.add(serverId.toString());
+      await prefs.setStringList(_pendingDeletionsKey, pending);
+    }
+  }
+
+  Future<void> loadTasksOfflineFirst() async {
+    if (_userId == null || _isSyncing) return;
+
     _isSyncing = true;
+    _isTaskLoading = true;
     _errorMessage = null;
     notifyListeners();
 
     try {
-      final unsyncedTasks = await _localDb.getUnsyncedTasks();
-      int failCount = 0;
+      // TAHAP 0: SINKRONKAN PENGHAPUSAN
+      final prefs = await SharedPreferences.getInstance();
+      final pendingDeletions = prefs.getStringList(_pendingDeletionsKey) ?? [];
+      List<String> successfulDeletions = [];
 
-      for (final task in unsyncedTasks) {
-        if (task.serverId == null) {
-          // Create
-          final serverTask = await _apiService.createTask(task);
-          if (serverTask != null) {
-            await _localDb.updateTask(task.copyWith(
-              serverId: serverTask.serverId,
-              isSynced: true,
-              createdAt: serverTask.createdAt 
-            ));
-          } else {
-            failCount++;
-          }
-        } else {
-          // Update
-          final success = await _apiService.updateTask(task);
-          if (success) {
-            await _localDb.updateTask(task.copyWith(isSynced: true));
-          } else {
-            failCount++;
-          }
+      if (pendingDeletions.isNotEmpty) {
+        for (final idStr in pendingDeletions) {
+          try {
+            if (await _apiService.deleteTask(int.parse(idStr))) {
+              successfulDeletions.add(idStr);
+            }
+          } catch (e) { /* Abaikan jika gagal, coba lagi nanti */ }
+        }
+        if (successfulDeletions.isNotEmpty) {
+          final updatedPending = List<String>.from(pendingDeletions)
+            ..removeWhere((id) => successfulDeletions.contains(id));
+          await prefs.setStringList(_pendingDeletionsKey, updatedPending);
         }
       }
 
-      // Jika ada kegagalan, beri tahu user
-      if (failCount > 0) {
-        _errorMessage = 'Gagal menyinkronkan $failCount task. Cek koneksi atau RLS Supabase.';
-      } else {
-        // Jika sukses semua, update list & timestamp
-        await loadTasksOfflineFirst(skipLoadingState: true);
-        await _updateLastSyncTime();
+      // TAHAP 1: UPLOAD PERUBAHAN LOKAL
+      final localTasks = await _localDb.getAllTasks();
+      final unsyncedTasks = localTasks.where((t) => !t.isSynced).toList();
+
+      for (final taskToSync in unsyncedTasks) {
+        try {
+          if (taskToSync.serverId == null) {
+            final created = await _apiService.createTask(taskToSync);
+            if (created != null) {
+              await _localDb.updateTask(taskToSync.copyWith(
+                serverId: created.serverId,
+                isSynced: true,
+                createdAt: created.createdAt,
+              ));
+            }
+          } else {
+            if (await _apiService.updateTask(taskToSync)) {
+              await _localDb.updateTask(taskToSync.copyWith(isSynced: true));
+            }
+          }
+        } catch (e) { /* Abaikan */ }
       }
-      
-    } catch (e) {
-      _errorMessage = 'Gagal melakukan Force Sync: $e';
-    }
 
-    _isSyncing = false;
-    notifyListeners();
-  }
+      // TAHAP 2: DOWNLOAD DATA TERBARU
+      final remoteTasks = await _apiService.getTasks();
+      await _localDb.replaceAllTasks(remoteTasks.map((t) => t.copyWith(userId: _userId!, isSynced: true)).toList());
 
-  Future<void> loadTasksOfflineFirst({bool skipLoadingState = false}) async {
-    if (_userId == null) return;
-
-    if (!skipLoadingState) {
-      _isTaskLoading = true;
-      notifyListeners();
-    }
-
-    try {
+      // TAHAP 3: TAMPILKAN DATA FINAL
       _tasks = await _localDb.getAllTasks();
-      notifyListeners();
-
-      try {
-        final remoteTasks = await _apiService.getTasks();
-        
-        if (remoteTasks.isNotEmpty) {
-           final normalizedRemote = remoteTasks.map((t) {
-             return t.copyWith(
-               userId: _userId!,
-               isSynced: true,
-             );
-           }).toList();
-
-           final unsyncedLocal = await _localDb.getUnsyncedTasks();
-           
-           if (unsyncedLocal.isEmpty) {
-             await _localDb.replaceAllTasks(normalizedRemote);
-             await _updateLastSyncTime();
-             _tasks = await _localDb.getAllTasks();
-           } else {
-             // Opsional: beritahu user ada konflik
-           }
-        }
-      } catch (e) {
-        print("Offline load: $e");
-      }
-      
-      if (_errorMessage == null) { // Jangan timpa error dari forceSync
-        _errorMessage = null;
-      }
+      _errorMessage = null;
     } catch (e) {
-      _errorMessage = 'Gagal memuat data lokal.';
+      _errorMessage = 'Gagal sinkronisasi. Menampilkan data lokal.';
+      _tasks = await _localDb.getAllTasks();
+    } finally {
+      _isSyncing = false;
+      _isTaskLoading = false;
+      notifyListeners();
     }
-
-    _isTaskLoading = false;
-    notifyListeners();
   }
 
-  // ============================================================
-  // CRUD
-  // ============================================================
-  
   Future<bool> addTask(String title, String description) async {
     if (_userId == null) return false;
-
     _errorMessage = null;
 
     final localTask = Task(
@@ -294,85 +211,45 @@ class TaskProvider extends ChangeNotifier {
     );
 
     final localId = await _localDb.insertTask(localTask);
-    final taskInserted = localTask.copyWith(localId: localId);
-
-    _tasks.insert(0, taskInserted);
+    _tasks.insert(0, localTask.copyWith(localId: localId));
     notifyListeners();
 
-    _apiService.createTask(taskInserted).then((remoteCreated) async {
-      if (remoteCreated != null) {
-        final synced = taskInserted.copyWith(
-          serverId: remoteCreated.serverId,
-          createdAt: remoteCreated.createdAt ?? taskInserted.createdAt,
-          isSynced: true,
-        );
-        await _localDb.updateTask(synced);
-        
-        final idx = _tasks.indexWhere((t) => t.localId == taskInserted.localId);
-        if (idx != -1) {
-          _tasks[idx] = synced;
-          notifyListeners();
-        }
-        _updateLastSyncTime();
-      }
-    }).catchError((e) {
-      // Ignore
-    });
-
+    // Coba sinkronisasi di background
+    loadTasksOfflineFirst();
     return true;
   }
 
   Future<bool> toggleTask(Task task) async {
-    final updated = task.copyWith(
-      completed: !task.completed,
-      isSynced: false,
-    );
-
-    await _localDb.updateTask(updated);
-
+    final updatedLocal = task.copyWith(completed: !task.completed, isSynced: false);
+    await _localDb.updateTask(updatedLocal);
     final index = _tasks.indexWhere((t) => t.localId == task.localId);
     if (index != -1) {
-      _tasks[index] = updated;
+      _tasks[index] = updatedLocal;
       notifyListeners();
     }
-
-    if (task.serverId == null) return true;
-
-    _apiService.updateTask(updated.copyWith(serverId: task.serverId)).then((success) async {
-      if (success) {
-        final synced = updated.copyWith(isSynced: true);
-        await _localDb.updateTask(synced);
-        
-        final i = _tasks.indexWhere((t) => t.localId == synced.localId);
-        if (i != -1) {
-          _tasks[i] = synced;
-          notifyListeners();
-        }
-        _updateLastSyncTime();
-      }
-    }).catchError((e) {
-       // Ignore
-    });
-
+    
+    // Coba sinkronisasi di background
+    loadTasksOfflineFirst();
     return true;
   }
 
-  Future<bool> deleteTask(Task task) async {
-    if (task.localId == null) return false;
+  Future<void> deleteTask(Task task) async {
+    if (task.localId == null) return;
 
-    await _localDb.deleteTask(task.localId!);
+    final serverId = task.serverId;
+
+    // Hapus dari UI dan DB Lokal
     _tasks.removeWhere((t) => t.localId == task.localId);
+    await _localDb.deleteTask(task.localId!);
     notifyListeners();
 
-    if (task.serverId == null) return true;
+    // Jika task sudah ada di server, tambahkan ke antrean penghapusan
+    if (serverId != null) {
+      await _addPendingDeletion(serverId);
+    }
 
-    _apiService.deleteTask(task.serverId!).then((success) {
-       if (success) _updateLastSyncTime();
-    }).catchError((e) {
-       // Ignore
-    });
-
-    return true;
+    // Coba sinkronisasi di background
+    loadTasksOfflineFirst();
   }
 
   void clearError() {
